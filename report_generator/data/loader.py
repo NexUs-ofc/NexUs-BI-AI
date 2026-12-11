@@ -66,14 +66,15 @@ def load_dados(ano: int, mes: int, previous: dict | None = None, source: str | N
     return build_dados(load_month(ano, mes), previous), "mock"
 
 
-def load_dashboard(ano: int, mes: int, history_loader=list, source: str | None = None) -> dict:
-    """JSON do Dashboard. `history_loader` (meses anteriores do Mongo) só é chamado no mock: na Gold a série
-    mensal já vem de kpi_desperdicio_mensal."""
+def load_dashboard(ano: int, mes: int | None, history_loader=list, source: str | None = None) -> dict:
+    """JSON do Dashboard. `mes=None` pede o ano inteiro; relatórios continuam consultados por mês."""
     if _source(source) == "databricks":
         from report_generator.analysis.gold import gold_dashboard
         from report_generator.data.databricks import load_gold_cached
 
         return gold_dashboard(load_gold_cached(ano, mes))
+    if mes is None:
+        raise ValueError("O dashboard anual requer REPORT_DATA_SOURCE=databricks.")
     from report_generator.analysis.dashboard import build_dashboard
 
     return build_dashboard(load_month(ano, mes), history_loader())

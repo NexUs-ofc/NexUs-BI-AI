@@ -104,6 +104,8 @@ def _foto_do_mes(gold: GoldData) -> bool:
         ano, mes = (int(x) for x in gold.data_foto.split("-")[:2])
     except ValueError:
         return False
+    if gold.mes is None:
+        return ano == gold.ano
     return (ano, mes) == (gold.ano, gold.mes)
 
 
@@ -350,7 +352,7 @@ def _category_shelf_life(estoque: pd.DataFrame) -> list[tuple[dict, str]]:
 
 def gold_dashboard(gold: GoldData) -> dict:
     """JSON do Dashboard (DashboardData do NexUs-Web) a partir da Gold."""
-    mes = _row(gold.mensal, ano_mes=ano_mes(gold.ano, gold.mes))
+    mes = _row(gold.mensal, ano_mes=ano_mes(gold.ano, gold.mes)) if gold.mes is not None else None
     estado = None if gold.estado.empty else gold.estado.iloc[0]
     expired = soon = no_expiry = 0
     if estado is not None and not pd.isna(estado["unidades"]):
@@ -366,8 +368,14 @@ def gold_dashboard(gold: GoldData) -> dict:
     shelf = _category_shelf_life(fatos["estoque_categoria"])
     regions |= {cell["regionId"] for cell in [*waste[0], *consumption[0]]}
     names = dict.fromkeys([*waste[1], *consumption[1], *(name for _, name in shelf)])
+    if gold.mes is None and not gold.mensal.empty:
+        discarded = float(gold.mensal["unidades_descartadas"].fillna(0).sum())
+        moved = float(gold.mensal["unidades_movimentadas"].fillna(0).sum())
+        waste_rate = round(100 * discarded / moved, 1) if moved else 0
+    else:
+        waste_rate = _get(mes, "d1_pct") or 0
     return {
-        "summary": {"wasteRate": _get(mes, "d1_pct") or 0, "expiredKg": expired, "expiringInSevenDaysKg": soon,
+        "summary": {"wasteRate": waste_rate, "expiredKg": expired, "expiringInSevenDaysKg": soon,
                     "withoutExpiryKg": no_expiry},
         "monthlyTarget": 15.0,
         "monthlyWaste": _monthly_waste(gold.mensal),
@@ -383,6 +391,7 @@ def gold_dashboard(gold: GoldData) -> dict:
                          for _, r in fatos["abaixo_minimo"].iterrows()],
         "meta": {"ano": gold.ano, "mes": gold.mes, "fonte": "databricks", "unidade": "unidades",
                  "temDespensa": estado is not None,
-                 "parcial": (gold.ano, gold.mes) == (datetime.now(BRAZIL_TZ).year, datetime.now(BRAZIL_TZ).month),
+                 "parcial": gold.ano == datetime.now(BRAZIL_TZ).year if gold.mes is None else
+                 (gold.ano, gold.mes) == (datetime.now(BRAZIL_TZ).year, datetime.now(BRAZIL_TZ).month),
                  "dataReferencia": str(estado["data_referencia"]) if estado is not None else gold.data_foto},
     }

@@ -76,7 +76,7 @@ Ler: perfis `REPORT_READ_PROFILES` (padrão COMPANY, ADMIN). Gerar: `REPORT_WRIT
 
 | Rota | Quem | O que faz |
 |---|---|---|
-| `GET /dashboard?ano=&mes=` | leitura | dados de todas as visualizações do Dashboard (padrão: último mês fechado), no formato `DashboardData` do NexUs-Web |
+| `GET /dashboard` | leitura | dados anuais do Dashboard (ano atual por padrão; taxas mensais preservam a série mês a mês), no formato `DashboardData` do NexUs-Web. `?ano=&mes=` mantém a consulta mensal |
 | `GET /reports?meses=6&busca=` | leitura | PDFs agrupados por mês, do mais recente para o mais antigo (tela Relatórios) |
 | `GET /reports/{ano}/{mes}` | leitura | JSON do relatório |
 | `GET /reports/{ano}/{mes}/pdf` | leitura | o PDF; `?download=true` baixa em vez de abrir |

@@ -39,6 +39,7 @@ from report_generator.auth.dependencies import (
 from report_generator.charts_data import charts_payload
 from report_generator.config import (
     BRAZIL_TZ,
+    DATA_SOURCE,
     DASHBOARD_REFRESH_HOURS,
     HISTORY_MONTHS,
     SIGNED_URL_SECONDS,
@@ -58,8 +59,8 @@ Mes = Annotated[int, Path(ge=1, le=12)]
 Reader = Annotated[CurrentUser, Depends(require_reader)]
 Writer = Annotated[CurrentUser, Depends(require_writer)]
 
-# (ano, mes) -> (rótulo do período de cache, dados). Veja `_cache_slot`.
-_dashboard_cache: dict[tuple[int, int], tuple[str, dict]] = {}
+# (ano, mes ou ano inteiro) -> (rótulo do período de cache, dados). Veja `_cache_slot`.
+_dashboard_cache: dict[tuple[int, int | None], tuple[str, dict]] = {}
 
 
 def _cache_slot(now: datetime) -> str:
@@ -98,29 +99,35 @@ def _history(ano: int, mes: int) -> list[dict]:
 @router.get("/dashboard")
 def dashboard(
     _user: Reader,
-    ano: Annotated[int | None, Query(ge=2020, le=2100, description="padrão: o mês atual (parcial)")] = None,
+    ano: Annotated[int | None, Query(ge=2020, le=2100, description="padrão: o ano atual")] = None,
     mes: Annotated[int | None, Query(ge=1, le=12)] = None,
 ) -> dict:
-    """Dados de todas as visualizações do Dashboard, no formato `DashboardData` do site."""
-    if (ano is None) != (mes is None):
-        raise HTTPException(422, "Informe ano e mes juntos (ou nenhum dos dois).")
-    if ano is None:
-        # Mês ATUAL (parcial): o anterior pode não ter foto da despensa e a tela ficaria zerada.
+    """Dados do ano atual (ou do mês solicitado), no formato `DashboardData` do site."""
+    if mes is not None and ano is None:
+        raise HTTPException(422, "Informe ano junto com mes.")
+    if DATA_SOURCE == "mock" and ano is not None and mes is None:
+        raise HTTPException(422, "Informe ano e mes juntos para a fonte mock.")
+    if DATA_SOURCE == "mock" and ano is None:
         ano, mes = scheduler.current_month()
+    elif ano is None:
+        ano = datetime.now(BRAZIL_TZ).year
     slot = _cache_slot(datetime.now(BRAZIL_TZ))
     cached = _dashboard_cache.get((ano, mes))
     if cached and cached[0] == slot:
         return cached[1]
     try:
-        data = load_dashboard(ano, mes, lambda: _history(ano, mes))
+        mes_historico = mes or scheduler.current_month()[1]
+        data = load_dashboard(ano, mes, lambda: _history(ano, mes_historico))
     except Exception as error:
         if cached:
             # Databricks fora do ar ou cota estourada: mantém os últimos dados bons em vez de quebrar o
             # site. O JSON já carrega sua própria `meta.dataReferencia`, então o front mostra de quando é.
-            log.warning("Falha ao atualizar o dashboard de %02d/%d; mantendo os dados de %s (%s)", mes, ano,
-                       cached[0], error)
+            periodo = f"{mes:02d}/{ano}" if mes is not None else str(ano)
+            log.warning("Falha ao atualizar o dashboard de %s; mantendo os dados de %s (%s)", periodo,
+                        cached[0], error)
             return cached[1]
-        log.exception("Falha ao montar o dashboard de %02d/%d", mes, ano)
+        periodo = f"{mes:02d}/{ano}" if mes is not None else str(ano)
+        log.exception("Falha ao montar o dashboard de %s", periodo)
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
                             "Não foi possível carregar os dados do dashboard agora.") from error
     _dashboard_cache[(ano, mes)] = (slot, data)
