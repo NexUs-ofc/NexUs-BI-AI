@@ -78,7 +78,7 @@ _IDENTIFIER = re.compile(r"^[A-Za-z0-9_]+$")
 @dataclass
 class GoldData:
     ano: int
-    mes: int
+    mes: int | None
     mensal: pd.DataFrame  # meses até (ano, mes), em ordem cronológica
     estado: pd.DataFrame  # 0 ou 1 linha: a última foto do mês
     uf: pd.DataFrame
@@ -101,31 +101,44 @@ def table_name(table: str) -> str:
     return ".".join(_ident(p) for p in (DATABRICKS["catalog"], DATABRICKS["schema"], table))
 
 
-def build_queries(ano: int, mes: int) -> dict[str, tuple[str, dict]]:
-    """SQL (com parâmetros nomeados) de cada tabela. Separado da conexão para dar para testar."""
-    am = ano_mes(ano, mes)
+def build_queries(ano: int, mes: int | None) -> dict[str, tuple[str, dict]]:
+    """SQL por mês (relatórios) ou pelo ano até agora (dashboard), com parâmetros nomeados."""
+    am = None if mes is None else ano_mes(ano, mes)
+    inicio = f"{ano}-01" if am is None else am
+    fim = f"{ano}-12" if am is None else am
+    periodo = {"inicio": inicio, "fim": fim} if am is None else {"ano_mes": am}
 
     def select(table: str, tail: str = "", params: dict | None = None) -> tuple[str, dict]:
         cols = ", ".join(f"`{c}`" for c in COLUMNS[table])
         return f"SELECT {cols} FROM {table_name(table)}{tail}", params or {}
 
     return {
-        "kpi_desperdicio_mensal": select("kpi_desperdicio_mensal", " WHERE `ano_mes` <= :ano_mes ORDER BY `ano_mes`",
-                                         {"ano_mes": am}),
-        "kpi_estado_diario": select("kpi_estado_diario", " WHERE `ano_mes` = :ano_mes ORDER BY "
-                                    "`ultimo_dia_do_mes` DESC, `data_referencia` DESC LIMIT 1", {"ano_mes": am}),
+        "kpi_desperdicio_mensal": select(
+            "kpi_desperdicio_mensal",
+            " WHERE `ano_mes` BETWEEN :inicio AND :fim ORDER BY `ano_mes`" if am is None
+            else " WHERE `ano_mes` <= :ano_mes ORDER BY `ano_mes`", periodo),
+        "kpi_estado_diario": select(
+            "kpi_estado_diario",
+            " WHERE `ano_mes` BETWEEN :inicio AND :fim ORDER BY `data_referencia` DESC LIMIT 1"
+            if am is None else " WHERE `ano_mes` = :ano_mes ORDER BY `ultimo_dia_do_mes` DESC, `data_referencia` DESC LIMIT 1",
+            periodo),
         "kpi_uf": select("kpi_uf"),
         "kpi_cards": select("kpi_cards", " ORDER BY `data_referencia` DESC LIMIT 1"),
-        **{name: (sql, {"ano_mes": am}) for name, sql in _fato_queries().items()},
+        **{name: (sql, periodo) for name, sql in _fato_queries(annual=am is None).items()},
     }
 
 
-def _fato_queries() -> dict[str, str]:
-    """SQL agregado sobre fato_*/dim_*. A foto da despensa é a última do mês pedido (:ano_mes)."""
+def _fato_queries(annual: bool = False) -> dict[str, str]:
+    """SQL agregado por período; estoque usa a última foto do intervalo solicitado."""
     t = {name: table_name(name) for name in ("fato_movimento", "fato_estoque", "fato_estoque_minimo",
                                                "dim_alimento", "dim_localidade")}
+    evento_periodo = "m.ano_mes_evento BETWEEN :inicio AND :fim" if annual else "m.ano_mes_evento = :ano_mes"
+    estoque_periodo = "ano_mes_referencia BETWEEN :inicio AND :fim" if annual else "ano_mes_referencia = :ano_mes"
+    minimo_periodo = "date_format(data_referencia, 'yyyy-MM') BETWEEN :inicio AND :fim" if annual else \
+        "date_format(data_referencia, 'yyyy-MM') = :ano_mes"
     estoque = f"""WITH foto AS (
-            SELECT MAX(data_referencia) AS d FROM {t['fato_estoque']} WHERE ano_mes_referencia = :ano_mes),
+            SELECT MAX(data_referencia) AS d FROM {t['fato_estoque']}
+            WHERE {estoque_periodo}),
         base AS (
             SELECT a.categoria, e.sk_perfil, e.quantidade, e.tem_validade, e.vence_7d,
                    CASE WHEN e.tem_validade = 1 THEN e.vida_util_dias END AS v
@@ -140,13 +153,13 @@ def _fato_queries() -> dict[str, str]:
             SELECT SUM(m.unidades) AS unidades_saidas, SUM(m.qtd_descartada) AS unidades_descartadas,
                    {sem_perfil_nulo} AS casas, COUNT(*) AS operacoes
             {evento}
-            WHERE m.ano_mes_evento = :ano_mes""",
+            WHERE {evento_periodo}""",
         "evento_categoria": f"""
             SELECT a.categoria, SUM(m.qtd_descartada) AS unidades_descartadas, SUM(m.unidades) AS unidades_saidas,
                    {sem_perfil_nulo} AS casas
             {evento}
             JOIN {t['dim_alimento']} a ON a.sk_alimento = m.sk_alimento
-            WHERE m.ano_mes_evento = :ano_mes
+            WHERE {evento_periodo}
             GROUP BY a.categoria""",
         "evento_regiao": f"""
             SELECT l.regiao, SUM(m.qtd_descartada) AS unidades_descartadas, SUM(m.unidades) AS unidades_saidas,
@@ -154,17 +167,17 @@ def _fato_queries() -> dict[str, str]:
                    SUM(CASE WHEN m.esquecido = 1 THEN m.qtd_descartada END) AS esquecidas
             {evento}
             JOIN {t['dim_localidade']} l ON l.sk_localidade = m.sk_localidade
-            WHERE m.ano_mes_evento = :ano_mes
+            WHERE {evento_periodo}
             GROUP BY l.regiao""",
         "evento_momento": f"""
             SELECT m.momento_descarte AS momento, SUM(m.qtd_descartada) AS unidades
             {evento}
-            WHERE m.ano_mes_evento = :ano_mes AND m.expirado = 1
+            WHERE {evento_periodo} AND m.expirado = 1
             GROUP BY m.momento_descarte""",
         "evento_atraso_faixas": f"""
             SELECT CAST(FLOOR(m.dias_apos_vencimento / 7) * 7 AS INT) AS inicio, SUM(m.qtd_descartada) AS unidades
             {evento}
-            WHERE m.ano_mes_evento = :ano_mes AND m.expirado = 1 AND m.dias_apos_vencimento >= 0
+            WHERE {evento_periodo} AND m.expirado = 1 AND m.dias_apos_vencimento >= 0
             GROUP BY 1""",
         "evento_atraso_categoria": f"""
             SELECT a.categoria,
@@ -175,7 +188,7 @@ def _fato_queries() -> dict[str, str]:
                    SUM(m.qtd_descartada) AS unidades
             {evento}
             JOIN {t['dim_alimento']} a ON a.sk_alimento = m.sk_alimento
-            WHERE m.ano_mes_evento = :ano_mes AND m.expirado = 1 AND m.dias_apos_vencimento >= 0
+            WHERE {evento_periodo} AND m.expirado = 1 AND m.dias_apos_vencimento >= 0
             GROUP BY a.categoria""",
         "regiao_categoria": f"""
             SELECT a.categoria, l.regiao,
@@ -184,7 +197,7 @@ def _fato_queries() -> dict[str, str]:
             FROM {t['fato_movimento']} m
             JOIN {t['dim_alimento']} a ON a.sk_alimento = m.sk_alimento
             JOIN {t['dim_localidade']} l ON l.sk_localidade = m.sk_localidade
-            WHERE m.ano_mes_evento = :ano_mes
+            WHERE {evento_periodo}
             GROUP BY a.categoria, l.regiao""",
         "estoque_categoria": f"""{estoque},
         q AS (
@@ -217,7 +230,7 @@ def _fato_queries() -> dict[str, str]:
         "abaixo_minimo": f"""
             WITH foto AS (
                 SELECT MAX(data_referencia) AS d FROM {t['fato_estoque_minimo']}
-                WHERE date_format(data_referencia, 'yyyy-MM') = :ano_mes)
+                WHERE {minimo_periodo})
             SELECT a.alimento, a.categoria, COUNT(DISTINCT m.sk_perfil) AS households,
                    SUM(m.minimo - m.estoque) AS faltam
             FROM {t['fato_estoque_minimo']} m JOIN {t['dim_alimento']} a ON a.sk_alimento = m.sk_alimento
@@ -260,12 +273,12 @@ def empty_frame(table: str) -> pd.DataFrame:
     return to_frame(table, pd.DataFrame(columns=COLUMNS[table]))
 
 
-def load_gold(ano: int, mes: int, connect=_connect) -> GoldData:
+def load_gold(ano: int, mes: int | None, connect=_connect) -> GoldData:
     frames = {}
     with connect() as connection, connection.cursor() as cursor:
         for table, (query, params) in build_queries(ano, mes).items():
             if table in STATE_TABLES and frames["kpi_estado_diario"].empty:
-                frames[table] = empty_frame(table)  # mês sem foto da despensa: poupa a cota do warehouse
+                frames[table] = empty_frame(table)  # intervalo sem foto da despensa: poupa a cota do warehouse
                 continue
             cursor.execute(query, params)
             frames[table] = to_frame(table, cursor.fetchall_arrow().to_pandas())
@@ -277,11 +290,11 @@ def load_gold(ano: int, mes: int, connect=_connect) -> GoldData:
 
 
 # ---------------------------------------------------------------- cache (cota do warehouse)
-_cache: dict[tuple[int, int], tuple[float, GoldData]] = {}
+_cache: dict[tuple[int, int | None], tuple[float, GoldData]] = {}
 
 
-def load_gold_cached(ano: int, mes: int, ttl: int | None = None, connect=_connect) -> GoldData:
-    """`load_gold` com cache em memória por (ano, mes) durante `ttl` segundos (GOLD_CACHE_SECONDS).
+def load_gold_cached(ano: int, mes: int | None, ttl: int | None = None, connect=_connect) -> GoldData:
+    """`load_gold` com cache em memória por (ano, mês ou ano inteiro) durante `ttl` segundos.
 
     O relatório diário e o GET /dashboard pedem o mesmo mês no mesmo processo: o segundo reaproveita o
     resultado em vez de acordar o warehouse de novo."""
